@@ -5,7 +5,7 @@
 
 **Turn repositories into AI-friendly format (.md / .json / .xml / .toon)**
 
-tria scans a git repository, analyzes commits, branches, and contributors, extracts and chunks files intelligently, and sproduces summaries that are ready for LLM consumption. Perfect for onboarding and documentation generation.
+tria scans a git repository, analyzes commits, branches, and contributors, builds an internal multi-language code relation graph with function signatures and architecture highlights, and produces token-efficient summaries ready for local and cloud LLMs. Perfect for Local AI context, onboarding, and documentation generation.
 
 ## 🚀 Features
 
@@ -14,9 +14,13 @@ tria scans a git repository, analyzes commits, branches, and contributors, extra
 - ✅ Create project structure tree
 - ✅ Analyze commits, branches and contributors
 - ✅ Exclude binary files and common ignore patterns, default gitignore file support & custom exclusions
-- ✅ Python, JavaScript, TypeScript, Markdown, Dockerfile and License parsers
+- ✅ Multi-language `tree-sitter` AST analysis for Python, JavaScript, TypeScript, Java, and Go (plus Markdown, Dockerfile, and License parsers)
+- ✅ Repo-internal multi-relation dependency graph (`imports`, `inherits`, `implements`, `calls`, `instantiates`, `uses_type`) with edge weights
+- ✅ Function/method signatures & 1-line docstrings
+- ✅ Architecture Overview (`entry_points` and `core_nodes`) for fast codebase navigation
+- ✅ Local AI token optimizations: `--granularity file|symbol` and TOON `file_aliases` compression
 - ✅ Simple line-based chunking
-- ✅ Multiple output formats
+- ✅ Multiple output formats (`toon`, `md`, `json`, `xml`)
 - ✅ [PyPI package (git2mind)](https://pypi.org/project/git2mind/)
 
 ## 📦 Installation
@@ -35,8 +39,11 @@ pip install -e tria
 ### Basic Usage
 
 ```bash
-# Generate summary of current directory (TOON by default)
+# Generate summary of current directory (TOON by default, symbol-level graph)
 tria .
+
+# File-level relation graph for large repos / smaller Local AI context windows
+tria . --granularity file
 
 # Generate Markdown summary (Better for human reading)
 tria . -f md
@@ -65,6 +72,7 @@ Usage: tria PATH [OPTIONS]
 Options:
   -f, --format [toon|md|json|xml]    Output format (default: toon)
   -o, --output PATH                  Output file path (default: ./tria_output.[toon|md|json|xml])
+  --granularity [symbol|file]        Relation graph granularity (default: symbol; use file for smaller context windows)
   --exclude PATTERN                  Exclude path pattern (can be repeated)
   --no-gitignore                     Do not use .gitignore to exclude files
   --git-history                      Include git history (commits, contributors). Disabled by default
