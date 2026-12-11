@@ -8,6 +8,7 @@ from pathlib import Path
 import argparse
 
 from src.chunker import SimpleChunker
+from src.graph_builder import GraphBuilder
 from src.readers import RepoReader
 from src.writers import JsonWriter, MarkdownWriter, XMLWriter, TOONWriter
 from src.git_analyzer import GitAnalyzer
@@ -34,6 +35,8 @@ Examples:
     parser.add_argument('path', help='Path to repository')
     parser.add_argument('-f', '--format', choices=['toon', 'md', 'json', 'xml'], default='toon',
                        help='Output format (default: toon)')
+    parser.add_argument('--granularity', choices=['symbol', 'file'], default='symbol',
+                       help='Dependency graph granularity: symbol (detailed symbol-level edges) or file (compact file-level edges for smaller context windows) (default: symbol)')
     parser.add_argument('-o', '--output', 
                        help='Output file path (default: ./tria_output.[toon|md|json|xml])')
     parser.add_argument('--exclude', action='append', default=[],
@@ -103,6 +106,11 @@ Examples:
         total_chunks += len(chunks)
     
     logger.info(f"Created {total_chunks} chunks from {len(documents)} documents")
+
+    # Build internal relation graph
+    graph_builder = GraphBuilder(documents)
+    code_graph = graph_builder.build(granularity=args.granularity)
+    logger.info(f"Built internal relation graph ({args.granularity} granularity) with {len(code_graph.edges)} edges")
     
     # Write output
     if not args.dry_run:
@@ -115,7 +123,7 @@ Examples:
                 writer = MarkdownWriter(logger)
             case _:
                 writer = TOONWriter(logger)
-        writer.write(str(repo_path), documents, args.output, git_analyzer, args.git_commits)
+        writer.write(str(repo_path), documents, args.output, git_analyzer, args.git_commits, code_graph)
         logger.info(f"✓ Output written to: {args.output}")
     else:
         logger.info("Dry run - no output written")

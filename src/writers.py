@@ -6,8 +6,43 @@ from typing import List, Optional, Any, Dict
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 
-from src.data_models import Document
+from src.data_models import CodeGraph, Document, Symbol
 from src.git_analyzer import GitAnalyzer
+from src.parsers import CODE_LANGUAGES
+
+
+def _format_symbol_entry(sym: Symbol, markdown: bool = False) -> Optional[str]:
+    """Format a Symbol into a concise signature + 1-line docstring string."""
+    if sym.signature:
+        sig = f"{sym.parent}.{sym.signature}" if sym.parent else sym.signature
+        if markdown:
+            return f"`{sig}` — {sym.docstring}" if sym.docstring else f"`{sig}`"
+        return f"{sig} — {sym.docstring}" if sym.docstring else sig
+    if sym.docstring:
+        label = f"{sym.kind} {sym.name}"
+        if markdown:
+            return f"`{label}` — {sym.docstring}"
+        return f"{label} — {sym.docstring}"
+    return None
+
+
+def _extract_signatures(doc: Document, markdown: bool = False) -> List[str]:
+    """Extract formatted symbol signatures/docstrings from a code document."""
+    signatures: List[str] = []
+    for sym in doc.meta.get("symbols", []):
+        if isinstance(sym, Symbol):
+            entry = _format_symbol_entry(sym, markdown=markdown)
+            if entry:
+                signatures.append(entry)
+    return signatures
+
+
+def _split_entity_id(entity_id: str) -> tuple[str, str]:
+    """Split 'file_path::Symbol' into (file_path, Symbol) or (file_path, '')."""
+    if "::" in entity_id:
+        file_part, sym_part = entity_id.split("::", 1)
+        return file_part, sym_part
+    return entity_id, ""
 
 
 def build_folder_structure(documents: List[Document]) -> dict:
@@ -48,7 +83,8 @@ class MarkdownWriter:
         self.logger = logger
     
     def write(self, repo_path: str, documents: List[Document], output_path: str, 
-              git_analyzer: Optional[GitAnalyzer] = None, commits_limit: int = 20):
+              git_analyzer: Optional[GitAnalyzer] = None, commits_limit: int = 20,
+              code_graph: Optional[CodeGraph] = None):
         """Generate markdown output"""
         content = []
         content.append(f"# Repo Summary: {Path(repo_path).absolute().name}\n")
@@ -106,6 +142,23 @@ class MarkdownWriter:
         log_tree(self.logger, tree)
         content.extend(format_tree_md(tree))
         content.append("```\n")
+
+        # Add Architecture Overview
+        if code_graph is not None:
+            content.append("## Architecture Overview\n")
+            content.append(f"**Granularity:** {code_graph.granularity}\n")
+            if code_graph.entry_points:
+                content.append("### Entry Points\n")
+                for ep in code_graph.entry_points:
+                    content.append(f"- `{ep}`")
+                content.append("")
+            if code_graph.core_nodes:
+                content.append("### Core Nodes\n")
+                content.append("| Node | In-Degree | Out-Degree |")
+                content.append("| --- | --- | --- |")
+                for cn in code_graph.core_nodes:
+                    content.append(f"| `{cn['id']}` | {cn['in_degree']} | {cn['out_degree']} |")
+                content.append("")
         
         content.append("## Files\n")
         
@@ -115,11 +168,16 @@ class MarkdownWriter:
             content.append(f"*Size:* {doc.size_bytes} bytes, {doc.lines} lines  ")
 
             # Add metadata
-            if doc.language in {"python", "javascript", "typescript"}:
+            if doc.language in CODE_LANGUAGES:
                 if doc.meta.get("classes", []):
                     content.append(f"*Classes:* {', '.join(doc.meta['classes'])}  ")
                 if doc.meta.get("functions", []):
                     content.append(f"*Functions:* {', '.join(doc.meta['functions'])}  ")
+                signatures = _extract_signatures(doc, markdown=True)
+                if signatures:
+                    content.append("*Signatures:*")
+                    for sig in signatures:
+                        content.append(f"- {sig}")
             elif doc.language == "markdown":
                 if doc.meta.get("headers", []):
                     content.append(f"*Headers:* {', '.join(doc.meta['headers'])}  ")
@@ -139,6 +197,15 @@ class MarkdownWriter:
                     env_str = ', '.join([f"{k}={v}" for k, v in doc.meta['env'].items()])
                     content.append(f"*ENV:* {env_str}  ")            
             
+            content.append("")
+
+        # Add Relations Graph
+        if code_graph and code_graph.edges:
+            content.append("## Relations\n")
+            content.append("| Source | Relation | Target | Weight |")
+            content.append("| --- | --- | --- | --- |")
+            for edge in code_graph.edges:
+                content.append(f"| `{edge.source}` | `{edge.relation}` | `{edge.target}` | {edge.weight} |")
             content.append("")
 
         # Write to file
@@ -171,13 +238,14 @@ class JsonWriter:
     """Writes output in JSON format"""
     
     def write(self, repo_path: str, documents: List[Document], output_path: str,
-              git_analyzer: Optional[GitAnalyzer] = None, commits_limit: int = 20):
+              git_analyzer: Optional[GitAnalyzer] = None, commits_limit: int = 20,
+              code_graph: Optional[CodeGraph] = None):
         """Generate JSON output"""
         tree = build_folder_structure(documents)
         log_tree(self.logger, tree)
         structure = tree_to_list(tree)
         
-        output = {
+        output: Dict[str, Any] = {
             "repo": {
                 "name": Path(repo_path).absolute().name,
                 "path": str(Path(repo_path).absolute()),
@@ -185,7 +253,6 @@ class JsonWriter:
                 "files_processed": len(documents)
             },
             "structure": structure,
-            "files": []
         }
         
         # Add Git History
@@ -233,6 +300,16 @@ class JsonWriter:
                 })
             
             output["git_history"] = git_data
+
+        # Add Architecture Overview
+        if code_graph is not None:
+            output["architecture"] = {
+                "granularity": code_graph.granularity,
+                "entry_points": list(code_graph.entry_points),
+                "core_nodes": list(code_graph.core_nodes),
+            }
+
+        output["files"] = []
         
         for doc in documents:
             file_info = {
@@ -243,9 +320,10 @@ class JsonWriter:
                 "metadata": {}
             }
             
-            if doc.language in {"python", "javascript", "typescript"}:
+            if doc.language in CODE_LANGUAGES:
                 file_info["metadata"]["functions"] = doc.meta.get("functions", [])
                 file_info["metadata"]["classes"] = doc.meta.get("classes", [])
+                file_info["metadata"]["signatures"] = _extract_signatures(doc)
             elif doc.language == "markdown":
                 file_info["metadata"]["headers"] = doc.meta.get("headers", [])
             elif doc.language == "license":
@@ -258,6 +336,9 @@ class JsonWriter:
                 file_info["metadata"]["env"] = doc.meta.get("env", "")
             
             output["files"].append(file_info)
+
+        if code_graph is not None:
+            output["relations"] = [edge.to_dict() for edge in code_graph.edges]
         
         # Write to file
         with open(output_path, 'w', encoding='utf-8') as f:
@@ -285,7 +366,8 @@ class XMLWriter:
         self.logger = logger
     
     def write(self, repo_path: str, documents: List[Document], output_path: str,
-              git_analyzer: Optional[GitAnalyzer] = None, commits_limit: int = 20):
+              git_analyzer: Optional[GitAnalyzer] = None, commits_limit: int = 20,
+              code_graph: Optional[CodeGraph] = None):
         """Generate XML output"""
         root = ET.Element("repository")
         
@@ -354,6 +436,22 @@ class XMLWriter:
         tree = build_folder_structure(documents)
         log_tree(self.logger, tree)
         tree_to_xml(structure, tree)
+
+        # Add Architecture Overview
+        if code_graph is not None:
+            arch_elem = ET.SubElement(root, "architecture")
+            arch_elem.set("granularity", code_graph.granularity)
+            if code_graph.entry_points:
+                ep_elem = ET.SubElement(arch_elem, "entry_points")
+                for ep in code_graph.entry_points:
+                    ET.SubElement(ep_elem, "node").text = ep
+            if code_graph.core_nodes:
+                cn_elem = ET.SubElement(arch_elem, "core_nodes")
+                for cn in code_graph.core_nodes:
+                    node_elem = ET.SubElement(cn_elem, "node")
+                    node_elem.set("id", str(cn["id"]))
+                    node_elem.set("in_degree", str(cn["in_degree"]))
+                    node_elem.set("out_degree", str(cn["out_degree"]))
         
         # Add files
         files_elem = ET.SubElement(root, "files")
@@ -368,7 +466,7 @@ class XMLWriter:
             # Add metadata
             metadata = ET.SubElement(file_elem, "metadata")
             
-            if doc.language in {"python", "javascript", "typescript"}:
+            if doc.language in CODE_LANGUAGES:
                 if doc.meta.get("functions"):
                     funcs = ET.SubElement(metadata, "functions")
                     for func in doc.meta["functions"]:
@@ -377,6 +475,11 @@ class XMLWriter:
                     classes = ET.SubElement(metadata, "classes")
                     for cls in doc.meta["classes"]:
                         ET.SubElement(classes, "class").text = cls
+                signatures = _extract_signatures(doc)
+                if signatures:
+                    sigs_elem = ET.SubElement(metadata, "signatures")
+                    for sig in signatures:
+                        ET.SubElement(sigs_elem, "signature").text = sig
             elif doc.language == "markdown":
                 if doc.meta.get("headers"):
                     headers = ET.SubElement(metadata, "headers")
@@ -400,6 +503,16 @@ class XMLWriter:
                         var = ET.SubElement(env_elem, "variable")
                         var.set("name", key)
                         var.text = value
+
+        # Add relations
+        if code_graph and code_graph.edges:
+            relations_elem = ET.SubElement(root, "relations")
+            for edge in code_graph.edges:
+                edge_elem = ET.SubElement(relations_elem, "edge")
+                edge_elem.set("source", edge.source)
+                edge_elem.set("relation", edge.relation)
+                edge_elem.set("target", edge.target)
+                edge_elem.set("weight", str(edge.weight))
         
         # Pretty print XML
         xml_str = minidom.parseString(ET.tostring(root)).toprettyxml(indent="  ")
@@ -491,7 +604,8 @@ class TOONWriter:
             return [f"{prefix}{self._escape_value(value)}"]
     
     def write(self, repo_path: str, documents: List[Document], output_path: str,
-              git_analyzer: Optional[GitAnalyzer] = None, commits_limit: int = 20):
+              git_analyzer: Optional[GitAnalyzer] = None, commits_limit: int = 20,
+              code_graph: Optional[CodeGraph] = None):
         """Generate TOON output"""
         content = []
         
@@ -500,7 +614,7 @@ class TOONWriter:
         log_tree(self.logger, tree)
         structure = tree_to_list(tree)
         
-        output = {
+        output: Dict[str, Any] = {
             "repo": {
                 "name": Path(repo_path).absolute().name,
                 "path": str(Path(repo_path).absolute()),
@@ -508,7 +622,6 @@ class TOONWriter:
                 "files_processed": len(documents)
             },
             "structure": structure,
-            "files": []
         }
         
         # Add Git History
@@ -556,6 +669,23 @@ class TOONWriter:
                 })
             
             output["git_history"] = git_data
+
+        # Add Architecture Overview
+        if code_graph is not None:
+            output["architecture"] = {
+                "granularity": code_graph.granularity,
+                "entry_points": list(code_graph.entry_points),
+                "core_nodes": [
+                    {
+                        "id": cn["id"],
+                        "in_degree": cn["in_degree"],
+                        "out_degree": cn["out_degree"],
+                    }
+                    for cn in code_graph.core_nodes
+                ],
+            }
+
+        output["files"] = []
         
         # Add files
         for doc in documents:
@@ -567,9 +697,12 @@ class TOONWriter:
                 "metadata": {}
             }
             
-            if doc.language in {"python", "javascript", "typescript"}:
+            if doc.language in CODE_LANGUAGES:
                 file_info["metadata"]["functions"] = doc.meta.get("functions", [])
                 file_info["metadata"]["classes"] = doc.meta.get("classes", [])
+                signatures = _extract_signatures(doc)
+                if signatures:
+                    file_info["metadata"]["signatures"] = signatures
             elif doc.language == "markdown":
                 file_info["metadata"]["headers"] = doc.meta.get("headers", [])
             elif doc.language == "license":
@@ -582,6 +715,34 @@ class TOONWriter:
                 file_info["metadata"]["env"] = doc.meta.get("env", "")
             
             output["files"].append(file_info)
+
+        if code_graph is not None:
+            if code_graph.edges:
+                files_in_relations = sorted({
+                    _split_entity_id(endpoint)[0]
+                    for edge in code_graph.edges
+                    for endpoint in (edge.source, edge.target)
+                })
+                path_to_alias = {path: f"f{i}" for i, path in enumerate(files_in_relations)}
+                alias_to_path = {f"f{i}": path for i, path in enumerate(files_in_relations)}
+
+                def _compress_id(entity_id: str) -> str:
+                    file_part, sym_part = _split_entity_id(entity_id)
+                    alias = path_to_alias[file_part]
+                    return f"{alias}::{sym_part}" if sym_part else alias
+
+                output["file_aliases"] = alias_to_path
+                output["relations"] = [
+                    {
+                        "source": _compress_id(edge.source),
+                        "relation": edge.relation,
+                        "target": _compress_id(edge.target),
+                        "weight": edge.weight,
+                    }
+                    for edge in code_graph.edges
+                ]
+            else:
+                output["relations"] = []
         
         # Convert to TOON format
         toon_lines = self._format_value(output, 0)
